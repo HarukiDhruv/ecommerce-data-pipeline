@@ -212,6 +212,45 @@ Psycopg streams validated rows into temporary PostgreSQL tables with COPY. A tra
 
 A structural CSV error or missing file fails the batch and rolls back business changes. Individual row errors are stored with source, record number, original payload and reason in rejected_records on successful runs. Rejection history is per run. Failed runs preserve the error and attempted counters in pipeline_logs. Structured events are written to logs/pipeline.jsonl. Pandas exports aggregate results to CSV.
 
+## Troubleshooting a pipeline run
+
+Start with the run audit rather than rerunning blindly. In the dedicated development database, inspect the latest entries with this read-only query:
+
+```sql
+SELECT run_id, status, started_at, ended_at,
+       extracted, accepted, rejected, duplicates, inserted, updated, error
+FROM pipeline_logs
+ORDER BY started_at DESC, run_id DESC
+LIMIT 5;
+```
+
+- **Success:** `extracted = accepted + rejected`; duplicates are a subset of rejected rows, not an additional count. An identical rerun should have zero inserted and updated rows even when records are accepted again.
+- **Failed:** business changes roll back and inserted/updated are reset to zero. Other counters describe attempted processing, not committed rows. Check the error and input files before retrying.
+- **Running:** a long-running or interrupted process can leave this status. Check whether the original process is still active before starting another one.
+
+To investigate records quarantined by the latest successful run without exposing the original payloads, group them by source and reason:
+
+```sql
+SELECT source, reason, count(*) AS records
+FROM rejected_records
+WHERE run_id = (
+    SELECT run_id FROM pipeline_logs
+    WHERE status = 'success'
+    ORDER BY started_at DESC, run_id DESC
+    LIMIT 1
+)
+GROUP BY source, reason
+ORDER BY records DESC, source, reason;
+```
+
+If the load succeeded but CSV export failed, retry only the reporting stage from the repository root:
+
+```powershell
+.venv\Scripts\python main.py report
+```
+
+This reads the current committed warehouse without regenerating source files or repeating the load.
+
 ## Operational limits
 
 Source IDs must be stable. Delta input supports inserts and updates. Deletions, late-arrival ordering and source change capture would require an explicit event contract. Validation holds reference keys and per-file IDs in memory. A process killed before finalization can leave a running audit entry. Report generation follows database commit and can be retried separately. The generator models one currency, simplified payment outcomes and no refunds. Future extensions include revision-aware ingestion, refund accounting and bounded-memory key validation.
