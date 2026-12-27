@@ -61,3 +61,32 @@ def test_constraints(database):
         database.execute("INSERT INTO products(id,category_id,name,price) VALUES (1,99,'Lamp',1)")
     with pytest.raises(psycopg.errors.CheckViolation):
         database.execute("INSERT INTO categories(id,name) VALUES (0,'Home')")
+
+
+def test_nonfinite_payments_are_quarantined_without_aborting(database, tmp_path):
+    generate(tmp_path, 5, 5, 5, 42)
+    path = tmp_path / "payments.jsonl"
+    invalid = [
+        '{"id": 101, "order_id": 1, "method": "UPI", "status": "Success", "amount": NaN}',
+        '{"id": 102, "order_id": 1, "method": "UPI", "status": "Success", "amount": Infinity}',
+        '{"id": 103, "order_id": 1, "method": "UPI", "status": "Success", "amount": -Infinity}',
+        '{"id": 104, "order_id": 1, "method": "UPI", "status": "Success", "amount": 1e999}',
+    ]
+    original = path.read_text(encoding="utf-8")
+    path.write_text("\n".join(invalid) + "\n" + original, encoding="utf-8")
+
+    run_id = run(tmp_path)
+
+    status, rejected, balance = database.execute(
+        "SELECT status,rejected,extracted-accepted-rejected FROM pipeline_logs WHERE run_id=%s",
+        (run_id,)).fetchone()
+    assert (status, rejected, balance) == ("success", 10, 0)
+    assert database.execute("SELECT count(*) FROM payments").fetchone() == (5,)
+    rows = database.execute(
+        "SELECT record_number,payload,reason FROM rejected_records "
+        "WHERE run_id=%s AND source='payments' ORDER BY record_number",
+        (run_id,)).fetchall()
+    assert [(number, payload) for number, payload, _ in rows] == [
+        (number, {"raw": line}) for number, line in enumerate(invalid, 1)]
+    assert all(reason.startswith("Invalid JSON") for _, _, reason in rows[:3])
+    assert rows[3][2] == "JSON number exceeds finite float range"
